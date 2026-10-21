@@ -50,6 +50,10 @@ env/
 /data/
 logs/
 reports/
+# 运行期软链（指向共享工作区目录，勿提交）
+data
+logs
+reports
 *.db
 *.sqlite
 *.sqlite3
