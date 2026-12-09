@@ -8,6 +8,7 @@ background task (e.g. via ``--schedule`` or a dedicated loop).
 
 Currently supported runtime events:
 - Price crossing threshold (above / below)
+- Price change percentage threshold (up / down)
 - Volume spike (> N× average)
 
 Other alert types remain defined as enum placeholders for future
@@ -30,13 +31,14 @@ import logging
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 
 class AlertType(str, Enum):
     PRICE_CROSS = "price_cross"
+    PRICE_CHANGE_PERCENT = "price_change_percent"
     VOLUME_SPIKE = "volume_spike"
     SENTIMENT_SHIFT = "sentiment_shift"
     RISK_FLAG = "risk_flag"
@@ -52,6 +54,7 @@ class AlertStatus(str, Enum):
 
 _RUNTIME_SUPPORTED_ALERT_TYPES = frozenset({
     AlertType.PRICE_CROSS,
+    AlertType.PRICE_CHANGE_PERCENT,
     AlertType.VOLUME_SPIKE,
 })
 
@@ -66,6 +69,66 @@ def _ensure_runtime_supported_alert_type(alert_type: AlertType) -> None:
             f"unsupported alert_type for current EventMonitor runtime: {alert_type.value} "
             f"(supported: {_supported_alert_type_names()})"
         )
+
+
+def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
+    """Read a numeric field from quote objects or dict-like payloads."""
+    if quote is None:
+        return None
+
+    for field_name in field_names:
+        if isinstance(quote, dict):
+            raw_value = quote.get(field_name)
+        else:
+            raw_value = getattr(quote, field_name, None)
+
+        if raw_value is None and hasattr(quote, "to_dict"):
+            try:
+                raw_value = quote.to_dict().get(field_name)
+            except Exception:
+                raw_value = None
+
+        if raw_value is None:
+            continue
+
+        if isinstance(raw_value, str):
+            raw_value = raw_value.strip().replace(",", "")
+            if raw_value.endswith("%"):
+                raw_value = raw_value[:-1].strip()
+            if not raw_value:
+                continue
+
+        try:
+            return float(raw_value)
+        except (TypeError, ValueError):
+            continue
+
+    return None
+
+
+# volume_spike baseline: mean volume of the sessions before the latest bar.
+VOLUME_SPIKE_LOOKBACK_SESSIONS = 20
+
+
+def measure_volume_spike(volumes: Any) -> Tuple[float, float]:
+    """Return ``(latest_volume, average_volume)`` for a ``volume_spike`` rule.
+
+    ``volumes`` is the daily volume column in date order. The latest bar is
+    compared with the mean of the ``VOLUME_SPIKE_LOOKBACK_SESSIONS`` bars
+    before it ("近 20 日均量"); the latest bar is not part of its own baseline.
+    With fewer prior bars the available ones are used; with none the average
+    is ``0.0`` so callers can treat it as unavailable.
+
+    Every volume_spike entry point (``EventMonitor`` and ``AlertService``)
+    must use this helper so the same rule gives the same result.
+
+    Raises ``IndexError`` for an empty series and ``TypeError`` /
+    ``ValueError`` for non-numeric volumes.
+    """
+    latest_volume = float(volumes.iloc[-1])
+    prior_volumes = volumes.iloc[-(VOLUME_SPIKE_LOOKBACK_SESSIONS + 1):-1]
+    average_volume = float(prior_volumes.mean()) if not prior_volumes.empty else 0.0
+    return latest_volume, average_volume
 
 
 @dataclass
@@ -91,6 +154,18 @@ class PriceAlert(AlertRule):
     def __post_init__(self):
         if not self.description:
             self.description = f"{self.stock_code} price {self.direction} {self.price}"
+
+
+@dataclass
+class PriceChangeAlert(AlertRule):
+    """Alert when intraday price change crosses a percentage threshold."""
+    alert_type: AlertType = AlertType.PRICE_CHANGE_PERCENT
+    direction: str = "up"  # "up" or "down"
+    change_pct: float = 3.0
+
+    def __post_init__(self):
+        if not self.description:
+            self.description = f"{self.stock_code} change {self.direction} {self.change_pct}%"
 
 
 @dataclass
@@ -202,22 +277,26 @@ class EventMonitor:
         """Check a single rule.  Returns TriggeredAlert if condition met."""
         if isinstance(rule, PriceAlert):
             return await self._check_price(rule)
+        elif isinstance(rule, PriceChangeAlert):
+            return await self._check_price_change(rule)
         elif isinstance(rule, VolumeAlert):
             return await self._check_volume(rule)
         # SentimentAlert and custom alerts require more context —
         # implemented as hooks for future extension
         return None
 
+    def _fetch_realtime_quote(self, stock_code: str) -> Any:
+        from data_provider import DataFetcherManager
+
+        return DataFetcherManager().get_realtime_quote(stock_code)
+
+    async def _get_realtime_quote(self, stock_code: str) -> Any:
+        return await asyncio.to_thread(self._fetch_realtime_quote, stock_code)
+
     async def _check_price(self, rule: PriceAlert) -> Optional[TriggeredAlert]:
         """Check price alert against realtime quote."""
         try:
-            def _fetch_quote():
-                from data_provider import DataFetcherManager
-
-                fm = DataFetcherManager()
-                return fm.get_realtime_quote(rule.stock_code)
-
-            quote = await asyncio.to_thread(_fetch_quote)
+            quote = await self._get_realtime_quote(rule.stock_code)
             if quote is None:
                 return None
 
@@ -242,6 +321,42 @@ class EventMonitor:
             logger.debug("[EventMonitor] _check_price error: %s", exc)
         return None
 
+    async def _check_price_change(self, rule: PriceChangeAlert) -> Optional[TriggeredAlert]:
+        """Check price-change percentage alert against realtime quote."""
+        try:
+            quote = await self._get_realtime_quote(rule.stock_code)
+            if quote is None:
+                return None
+
+            current_change_pct = _read_quote_float(
+                quote,
+                "change_pct",
+                "change_percent",
+                "pct_chg",
+                "change_rate",
+            )
+            if current_change_pct is None:
+                return None
+
+            threshold = abs(float(rule.change_pct))
+            direction = rule.direction.lower()
+            triggered = False
+            if direction == "up" and current_change_pct >= threshold:
+                triggered = True
+            elif direction == "down" and current_change_pct <= -threshold:
+                triggered = True
+
+            if triggered:
+                return TriggeredAlert(
+                    rule=rule,
+                    current_value=current_change_pct,
+                    message=f"🔔 {rule.stock_code} change {direction} {threshold:.2f}%: "
+                            f"current = {current_change_pct:+.2f}%",
+                )
+        except Exception as exc:
+            logger.debug("[EventMonitor] _check_price_change error: %s", exc)
+        return None
+
     async def _check_volume(self, rule: VolumeAlert) -> Optional[TriggeredAlert]:
         """Check volume spike against recent average."""
         try:
@@ -249,7 +364,7 @@ class EventMonitor:
                 from data_provider import DataFetcherManager
 
                 fm = DataFetcherManager()
-                return fm.get_daily_data(rule.stock_code, days=20)
+                return fm.get_daily_data(rule.stock_code, days=VOLUME_SPIKE_LOOKBACK_SESSIONS)
 
             result = await asyncio.to_thread(_fetch_daily_data)
             # get_daily_data returns (df, source) tuple or None
@@ -259,8 +374,7 @@ class EventMonitor:
             if df is None or df.empty:
                 return None
 
-            avg_vol = df["volume"].mean()
-            latest_vol = df["volume"].iloc[-1]
+            latest_vol, avg_vol = measure_volume_spike(df["volume"])
 
             if avg_vol > 0 and latest_vol > avg_vol * rule.multiplier:
                 return TriggeredAlert(
@@ -292,6 +406,9 @@ class EventMonitor:
             if isinstance(rule, PriceAlert):
                 entry["direction"] = rule.direction
                 entry["price"] = rule.price
+            elif isinstance(rule, PriceChangeAlert):
+                entry["direction"] = rule.direction
+                entry["change_pct"] = rule.change_pct
             elif isinstance(rule, VolumeAlert):
                 entry["multiplier"] = rule.multiplier
             results.append(entry)
@@ -312,6 +429,12 @@ class EventMonitor:
                         stock_code=stock_code,
                         direction=entry.get("direction", "above").lower(),
                         price=float(entry.get("price", 0.0)),
+                    )
+                elif alert_type == AlertType.PRICE_CHANGE_PERCENT.value:
+                    rule = PriceChangeAlert(
+                        stock_code=stock_code,
+                        direction=entry.get("direction", "up").lower(),
+                        change_pct=float(entry["change_pct"]),
                     )
                 elif alert_type == AlertType.VOLUME_SPIKE.value:
                     rule = VolumeAlert(
@@ -402,6 +525,16 @@ def validate_event_alert_rule(rule: Dict[str, Any]) -> None:
             raise ValueError(f"invalid price: {rule.get('price')}") from exc
         if price <= 0:
             raise ValueError("price must be > 0")
+    elif alert_type == AlertType.PRICE_CHANGE_PERCENT:
+        direction = str(rule.get("direction", "up")).lower()
+        if direction not in {"up", "down"}:
+            raise ValueError(f"invalid direction: {direction}")
+        try:
+            change_pct = float(rule.get("change_pct"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid change_pct: {rule.get('change_pct')}") from exc
+        if change_pct <= 0:
+            raise ValueError("change_pct must be > 0")
     elif alert_type == AlertType.VOLUME_SPIKE:
         try:
             multiplier = float(rule.get("multiplier", 2.0))
@@ -443,7 +576,7 @@ def build_event_monitor_from_config(config=None, notifier=None) -> Optional[Even
         title = f"Event Alert | {triggered.rule.stock_code}"
         content = triggered.message or triggered.rule.description or "Alert triggered"
         alert_text = NotificationBuilder.build_simple_alert(title=title, content=content, alert_type="warning")
-        sent = notification_service.send(alert_text)
+        sent = notification_service.send(alert_text, route_type="alert")
         if not sent:
             logger.info("[EventMonitor] No notification channel available for alert: %s", title)
 

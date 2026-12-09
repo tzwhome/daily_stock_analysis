@@ -12,9 +12,6 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.analyzer import AnalysisResult
 from src.core.pipeline import StockAnalysisPipeline
@@ -58,7 +55,15 @@ class _CriticalSectionTrackingNotifier:
         self._enter("generate", result.code)
         return f"single:{result.code}"
 
-    def _send(self, content: str, email_stock_codes=None) -> bool:
+    def _send(
+        self,
+        content: str,
+        email_stock_codes=None,
+        route_type=None,
+        severity=None,
+        dedup_key=None,
+        cooldown_key=None,
+    ) -> bool:
         stock_code = (email_stock_codes or ["unknown"])[0]
         self._enter("send", stock_code)
         return True
